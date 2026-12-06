@@ -6,6 +6,7 @@ const FormData = require('form-data');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { execFile } = require('child_process');
 const { EdgeTTS } = require('node-edge-tts');
 
 const app = express();
@@ -17,19 +18,16 @@ const PORT = process.env.PORT || 3000;
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim();
-const OPENROUTER_API_KEY = (process.env.OPENROUTER_API_KEY || '').trim();
 
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
-// Health check route
 app.get('/', (req, res) => {
   res.json({
     ok: true,
-    service: 'Viha AI Multi-Provider Voice Server (Gemini + Groq + Edge-TTS)',
+    service: 'Viha AI Multi-Provider Voice Server (Raw PCM + Text Chat)',
     geminiConfigured: Boolean(GEMINI_API_KEY),
-    groqConfigured: Boolean(GROQ_API_KEY),
-    openRouterConfigured: Boolean(OPENROUTER_API_KEY)
+    groqConfigured: Boolean(GROQ_API_KEY)
   });
 });
 
@@ -46,11 +44,8 @@ function isAuthStyleKey(key = '') {
   return key.startsWith('AQ.');
 }
 
-// Speech-to-Text via Groq Whisper (when GROQ_API_KEY is configured)
 async function transcribeWithGroq(filePath) {
-  if (!GROQ_API_KEY || isAuthStyleKey(GROQ_API_KEY) || !filePath) {
-    return null;
-  }
+  if (!GROQ_API_KEY || isAuthStyleKey(GROQ_API_KEY) || !filePath) return null;
 
   try {
     const form = new FormData();
@@ -72,20 +67,15 @@ async function transcribeWithGroq(filePath) {
       }
     );
 
-    const text = (response.data?.text || '').trim();
-    return text || null;
+    return (response.data?.text || '').trim() || null;
   } catch (err) {
-    const status = err.response?.status;
-    console.warn(`[GROQ STT WARN] Failed (${status || err.message})`);
+    console.warn(`[GROQ STT WARN] Failed (${err.response?.status || err.message})`);
     return null;
   }
 }
 
-// Primary LLM: Google Gemini API (supports standard AIza... keys)
 async function askGemini(promptText, systemPrompt) {
-  if (!GEMINI_API_KEY || isAuthStyleKey(GEMINI_API_KEY)) {
-    return null;
-  }
+  if (!GEMINI_API_KEY || isAuthStyleKey(GEMINI_API_KEY)) return null;
 
   const geminiModels = [
     'gemini-2.5-flash',
@@ -100,41 +90,23 @@ async function askGemini(promptText, systemPrompt) {
       const response = await axios.post(
         url,
         {
-          systemInstruction: {
-            parts: [{ text: systemPrompt }]
-          },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: promptText }]
-            }
-          ]
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: promptText }] }]
         },
-        {
-          headers: { 'Content-Type': 'application/json' },
-          timeout: 20000
-        }
+        { headers: { 'Content-Type': 'application/json' }, timeout: 20000 }
       );
 
-      const replyText =
-        response.data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (replyText) {
-        return replyText;
-      }
+      const replyText = response.data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      if (replyText) return replyText;
     } catch (err) {
-      const status = err.response?.status;
-      console.warn(`[GEMINI WARN] Model ${model} failed (${status || err.message})`);
+      console.warn(`[GEMINI WARN] Model ${model} failed (${err.response?.status || err.message})`);
     }
   }
-
   return null;
 }
 
-// Fallback LLM: Groq Chat Completions
 async function askGroq(promptText, systemPrompt) {
-  if (!GROQ_API_KEY || isAuthStyleKey(GROQ_API_KEY)) {
-    return null;
-  }
+  if (!GROQ_API_KEY || isAuthStyleKey(GROQ_API_KEY)) return null;
 
   try {
     const response = await axios.post(
@@ -156,34 +128,34 @@ async function askGroq(promptText, systemPrompt) {
       }
     );
 
-    const replyText =
-      response.data?.choices?.[0]?.message?.content?.trim();
-    return replyText || null;
+    return response.data?.choices?.[0]?.message?.content?.trim() || null;
   } catch (err) {
-    const status = err.response?.status;
-    console.warn(`[GROQ LLM WARN] Failed (${status || err.message})`);
+    console.warn(`[GROQ LLM WARN] Failed (${err.response?.status || err.message})`);
     return null;
   }
 }
 
 async function generateAIReply(userText) {
   const systemPrompt =
-    'You are Viha, a helpful, concise voice assistant robot. Answer clearly and briefly. If the user speaks in Sinhala, reply in natural Sinhala; if in English, reply in English.';
+    'You are Viha, a friendly, concise voice assistant robot. Keep replies short (1-2 sentences). If the user speaks Sinhala, reply in Sinhala; if English, reply in English.';
 
-  const geminiReply = await askGemini(userText, systemPrompt);
-  if (geminiReply) return geminiReply;
-
-  const groqReply = await askGroq(userText, systemPrompt);
-  if (groqReply) return groqReply;
-
-  return null;
+  return (await askGemini(userText, systemPrompt)) || (await askGroq(userText, systemPrompt));
 }
 
-async function synthesizeSpeechBase64(text) {
-  const outPath = path.join(
-    uploadDir,
-    `tts_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`
-  );
+function convertMp3ToPcm16k(mp3Path, pcmPath) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ffmpeg',
+      ['-y', '-i', mp3Path, '-ar', '16000', '-ac', '1', '-f', 's16le', pcmPath],
+      (err) => (err ? reject(err) : resolve())
+    );
+  });
+}
+
+async function synthesizePcmBuffer(text) {
+  const id = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const mp3Path = path.join(uploadDir, `tts_${id}.mp3`);
+  const pcmPath = path.join(uploadDir, `tts_${id}.pcm`);
 
   try {
     const voice = hasSinhala(text) ? 'si-LK-ThiliniNeural' : 'en-US-AriaNeural';
@@ -192,118 +164,66 @@ async function synthesizeSpeechBase64(text) {
       lang: hasSinhala(text) ? 'si-LK' : 'en-US',
       outputFormat: 'audio-24khz-48kbitrate-mono-mp3'
     });
-    await tts.ttsPromise(text, outPath);
-    const audioBuffer = fs.readFileSync(outPath);
-    return audioBuffer.toString('base64');
+    await tts.ttsPromise(text, mp3Path);
+    await convertMp3ToPcm16k(mp3Path, pcmPath);
+    return fs.readFileSync(pcmPath);
   } catch (err) {
-    console.warn(`[TTS WARN] EdgeTTS failed (${err.message})`);
+    console.warn(`[TTS/FFMPEG WARN] ${err.message}`);
     return null;
   } finally {
-    safeUnlink(outPath);
+    safeUnlink(mp3Path);
+    safeUnlink(pcmPath);
   }
 }
 
-// Text chat testing route (for typing & testing without microphone)
 async function handleTextChat(req, res) {
-  try {
-    const message = (
-      req.body?.message ||
-      req.body?.text ||
-      req.body?.prompt ||
-      ''
-    ).trim();
+  const message = (req.body?.message || req.body?.text || '').trim();
+  if (!message) return res.status(400).json({ ok: false, error: 'Missing message' });
 
-    if (!message) {
-      return res.status(400).json({
-        ok: false,
-        error: 'Please provide a message field in JSON body.'
-      });
-    }
+  console.log(`[USER TEXT]: ${message}`);
+  const reply = await generateAIReply(message);
+  if (!reply) return res.status(502).json({ ok: false, reply: 'No Reply' });
 
-    console.log(`[USER TEXT]: ${message}`);
-    const reply = await generateAIReply(message);
-
-    if (!reply) {
-      return res.status(502).json({
-        ok: false,
-        reply: 'No Reply',
-        error:
-          'No AI provider responded. Check GEMINI_API_KEY (AIza...) or GROQ_API_KEY (gsk_...).'
-      });
-    }
-
-    console.log(`[AI REPLY]: ${reply}`);
-    return res.json({
-      ok: true,
-      userText: message,
-      reply
-    });
-  } catch (err) {
-    console.error(`[SERVER ERROR]: ${err.message}`);
-    return res.status(500).json({
-      ok: false,
-      error: err.message
-    });
-  }
+  console.log(`[AI REPLY]: ${reply}`);
+  return res.json({ ok: true, userText: message, reply });
 }
 
 app.post('/chat', handleTextChat);
 app.post('/ask', handleTextChat);
 
-// Voice chat route for ESP32-S3 audio upload
-async function handleVoiceChat(req, res) {
+// Raw 16kHz 16-bit PCM stream for ESP32-S3
+app.post('/voice-chat', upload.single('audio'), async (req, res) => {
   const uploadedPath = req.file?.path;
   try {
-    let transcript = (req.body?.transcript || req.body?.text || '').trim();
-
-    if (!transcript && uploadedPath) {
-      transcript = (await transcribeWithGroq(uploadedPath)) || '';
-    }
-
+    const transcript = await transcribeWithGroq(uploadedPath);
     if (!transcript) {
-      return res.json({
-        ok: false,
-        transcript: '',
-        reply: 'No Reply',
-        reason: 'Transcription unavailable or empty audio'
-      });
+      console.log('[VOICE]: Empty or failed transcription');
+      return res.status(204).end();
     }
 
-    console.log(`[USER]: ${transcript}`);
+    console.log(`[USER VOICE]: ${transcript}`);
     const reply = await generateAIReply(transcript);
-
     if (!reply) {
-      return res.json({
-        ok: false,
-        transcript,
-        reply: 'No Reply',
-        reason: 'AI provider returned empty response'
-      });
+      console.log('[AI]: No reply generated');
+      return res.status(204).end();
     }
 
-    console.log(`[REPLY]: ${reply}`);
-    const audioBase64 = await synthesizeSpeechBase64(reply);
+    console.log(`[AI REPLY]: ${reply}`);
+    const pcmBuffer = await synthesizePcmBuffer(reply);
+    if (!pcmBuffer || pcmBuffer.length === 0) {
+      return res.status(204).end();
+    }
 
-    return res.json({
-      ok: true,
-      transcript,
-      reply,
-      audioBase64: audioBase64 || ''
-    });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', pcmBuffer.length);
+    return res.status(200).send(pcmBuffer);
   } catch (err) {
     console.error(`[SERVER ERROR]: ${err.message}`);
-    return res.status(500).json({
-      ok: false,
-      reply: 'No Reply',
-      error: err.message
-    });
+    return res.status(500).end();
   } finally {
     safeUnlink(uploadedPath);
   }
-}
-
-app.post('/voice-chat', upload.single('audio'), handleVoiceChat);
-app.post('/api/voice', upload.single('audio'), handleVoiceChat);
+});
 
 app.listen(PORT, () => {
   console.log(`Viha AI Gemini Server running on port ${PORT}`);
